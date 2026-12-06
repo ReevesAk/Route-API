@@ -1,25 +1,47 @@
 # Fuel Route API
 
-A Django REST API that plans the **cheapest diesel fuel stops** for a US road trip. Given an origin and destination, it fetches a real driving route, then walks the route in 500-mile windows to find the lowest-priced truck stop within 30 miles at each refueling point.
+A Django 6.1 REST API that plans the **cheapest fuel stops** for a US road trip. Give it a start and finish. It makes **one** routing call, then returns the route as a map, the cost-optimal stops for a **500-mile-range, 10-MPG** vehicle, and the **total fuel cost**.
+
+```
+POST /api/route/
+  { "origin": "Los Angeles, CA", "destination": "New York, NY" }
+```
+
+| | |
+|---|---|
+| External API calls | **1** per new route (ORS directions); **0** on repeat requests |
+| Planning time | ~50 ms for a 2,800-mile route, after the routing call |
+| Optimality | Provably cheapest plan, verified against an exact LP solver in the tests |
+| Map | GeoJSON in the response, a Google Maps link, and an interactive map page |
 
 ---
 
 ## How It Works
 
-```
-POST /api/route/
-  { "origin": "New York, NY", "destination": "Los Angeles, CA" }
-```
+1. **Locations resolve offline.** `"City, ST"` inputs (also `"City, State"` and `"City, ST 12345, USA"`) are looked up in the bundled `city_coords.json`, so no geocoding API is called. Street addresses fall back to ORS geocoding, which is cached.
+2. **One ORS Directions call** returns the driving route and its road distance. It's cached for 24 h in Redis, keyed by coordinates.
+3. **Corridor search.** The ~6,600 stations are held in memory as numpy arrays, loaded once at startup. The route is densified to 1-mile spacing and indexed in a KD-tree. Each station within `MAX_STATION_DETOUR_MILES` of the road gets a mile marker along the trip.
+4. **Optimal refuelling.** See below.
+5. **Response.** Stops, total cost and gallons, a compact GeoJSON map (route plus stops), a Google Maps URL, and a link to `/api/route/map/`. The finished plan is cached too.
 
-1. Both addresses are **geocoded in parallel** via OpenRouteService.
-2. A **single ORS Directions API call** returns the full driving route as GeoJSON.
-3. The route coordinates are handed to the **local fuel optimizer**, which:
-   - Samples waypoints every ~10 miles along the route
-   - Divides the trip into 500-mile range windows
-   - Within each window's 70–100% refuel zone, finds the cheapest diesel station within 30 miles using a lat-sorted spatial index
-4. The response includes each stop's name, address, price per gallon, gallons to fill, cost, and a Google Maps URL for the full trip.
+### Optimizer algorithm
 
-All geocoding and routing results are **cached in Redis** (24-hour TTL), so repeat requests for the same route respond in ~100ms instead of ~3s.
+This is the classic gas-station problem: stations at known positions along a fixed route, a 50-gallon tank (500 mi ÷ 10 MPG), and fuel bought in any amount. At each station:
+
+- If a **cheaper** station is within range, buy **just enough** to reach the nearest one.
+- Otherwise, if the destination is within range, buy just enough to finish.
+- Otherwise **fill up** (nothing cheaper is reachable) and drive to the cheapest station in range.
+
+This greedy rule is provably optimal. `fuel/test_optimizer.py` checks it against `scipy.optimize.linprog` on 450 random routes.
+
+The pure optimum sometimes stops for 2 gallons just to reach a station 1¢ cheaper. A cleanup pass removes any stop that saves less than `STOP_PENALTY_USD` (default $5). On LA→NYC that cuts 17 stops to 8 for $2.48. Pass `stop_penalty_usd: 0` for the strictly cheapest plan.
+
+### Assumptions
+
+- **The tank is empty at the origin** (override with `start_fuel_gallons`), so `total_fuel_cost` covers every gallon the trip burns. When no listed station is near the origin (the CSV has only 16 California stops, so this happens for LA), fuel for the drive to the first stop is billed at that stop's price. The response says so in `notes`.
+- **Station locations.** The CSV has no coordinates, so each stop is placed at its city's centre. That's why the default detour radius is 10 miles. Detour miles aren't added to fuel burn.
+- **Data cleanup.** The 620 non-US rows (Canadian provinces) are skipped. Stops listed more than once keep their **lowest** price, leaving 6,626 stations.
+- **Impossible routes.** If a stretch of road has no station within one tank's range, the API returns `422` with a `warnings` entry for each gap, rather than an impossible plan.
 
 ---
 
@@ -34,66 +56,39 @@ docker compose up --build
 
 This starts the API under gunicorn on [http://localhost:8000](http://localhost:8000) with a Redis cache. `curl localhost:8000/api/health/` should return `{"status": "ok", "cache": "ok"}`. The image installs dependencies from the hash-pinned `requirements.txt` and runs as a non-root user.
 
-To run without Docker, follow the steps below.
+### Without Docker
 
-### Prerequisites
-
-- Python 3.12+
-- Redis (optional — for response caching; without `REDIS_URL` the app uses an in-process cache)
-
-```bash
-brew install redis
-brew services start redis
-```
-
-### Install
+Requires Python 3.12+. Redis is optional: without `REDIS_URL`, the app uses an in-process cache.
 
 ```bash
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt        # runtime only
 pip install -r requirements-dev.txt    # runtime + test/lint tools
-```
-
-`requirements.txt` and `requirements-dev.txt` are lockfiles generated by [pip-tools](https://pip-tools.readthedocs.io/): every package, including transitive dependencies, is pinned with `==` and its SHA-256 hashes, so pip verifies each download and installs are reproducible.
-
-To add or upgrade a dependency, edit `requirements.in` (runtime) or `requirements-dev.in` (test/lint tools) and regenerate the lockfiles **with Python 3.12**, the oldest supported version, so dependencies that only apply to older Pythons are kept:
-
-```bash
-pip install pip-tools
-pip-compile --generate-hashes --strip-extras requirements.in
-pip-compile --generate-hashes --strip-extras requirements-dev.in
-```
-
-### Environment variables
-
-Copy the template and fill in your ORS key:
-
-```bash
-cp .env.example .env
-```
-
-`.env.example` lists every variable the app reads, with its default. Only `ORS_API_KEY` is needed to plan real routes; leave `REDIS_URL` empty to run without Redis.
-
-Get a free ORS API key at [openrouteservice.org](https://openrouteservice.org).
-
-### Data files
-
-Both data files are committed in the project root (next to `manage.py`):
-
-| File | Description |
-|------|-------------|
-| `fuel_prices.csv` | OPIS fuel station data (columns: `OPIS Truckstop ID`, `Truckstop Name`, `Address`, `City`, `State`, `Rack ID`, `Retail Price`) |
-| `city_coords.json` | City → lat/lon lookup used to geocode stations that lack coordinate columns |
-
-`city_coords.json` is a list of `{"city", "state_id", "lat", "lng"}` objects; see `fuel/geocoder.py` for how it is indexed.
-
-### Run
-
-```bash
+cp .env.example .env                   # add your ORS_API_KEY
 python manage.py migrate
 python manage.py runserver
 ```
+
+Get a free ORS API key at [openrouteservice.org](https://openrouteservice.org). Then try `http://localhost:8000/api/route/map/?origin=Los Angeles, CA&destination=New York, NY`, or import `postman_collection.json`.
+
+### Dependencies and lockfiles
+
+`requirements.txt` and `requirements-dev.txt` are hash-pinned lockfiles: every package, including transitive ones, is pinned with `==` and its SHA-256 hashes. To change a dependency, edit `requirements.in` or `requirements-dev.in` and regenerate for Python 3.12, the oldest supported version:
+
+```bash
+uv pip compile --python-version 3.12 --generate-hashes --strip-extras requirements.in -o requirements.txt
+uv pip compile --python-version 3.12 --generate-hashes --strip-extras requirements-dev.in -o requirements-dev.txt
+```
+
+### Data files
+
+Both files are committed next to `manage.py`:
+
+| File | Description |
+|------|-------------|
+| `fuel_prices.csv` | OPIS truck-stop prices (`OPIS Truckstop ID`, `Truckstop Name`, `Address`, `City`, `State`, `Rack ID`, `Retail Price`) |
+| `city_coords.json` | US city → lat/lon, used to place stations and to resolve `"City, ST"` inputs offline |
 
 ---
 
@@ -104,86 +99,89 @@ pip install -r requirements-dev.txt
 python manage.py test
 ```
 
-The suite runs fully offline: **no Redis, no ORS API key and no network access are required.** The project's test runner (`fuel_route_api/test_runner.py`) forces an in-memory cache and a dummy API key even if your `.env` sets `REDIS_URL`, and every ORS call is patched with `unittest.mock`.
-
-Lint and coverage (both also enforced in CI):
+The suite runs fully offline: **no Redis, no ORS API key and no network access are needed.** `fuel_route_api/test_runner.py` forces an in-memory cache and a dummy API key, and every ORS call is mocked.
 
 ```bash
 ruff check .
 coverage run manage.py test && coverage report   # fails below 90%
 ```
 
-CI (`.github/workflows/ci.yml`) runs lint, `manage.py check`, a missing-migrations check, and the test suite with coverage on Python 3.12 and 3.14 for every push and pull request.
+CI (`.github/workflows/ci.yml`) runs lint, pip-audit, `manage.py check`, a missing-migrations check, the tests with coverage on Python 3.12 and 3.14, and a Docker smoke test.
 
 ---
 
 ## API
 
-### `POST /api/route/`
+### `POST /api/route/` (or `GET` with query parameters)
 
 **Request**
 
 ```json
 {
-  "origin": "New York, NY",
-  "destination": "Los Angeles, CA"
+  "origin": "Los Angeles, CA",
+  "destination": "New York, NY",
+  "start_fuel_gallons": 0,
+  "stop_penalty_usd": 5
 }
 ```
 
-Both fields must resolve to US locations. Non-US addresses return a 400 error.
+| Field | Required | Notes |
+|---|---|---|
+| `origin`, `destination` | yes | US locations. `"City, ST"` resolves offline; street addresses use ORS geocoding. 2–200 characters, and they must differ. |
+| `start_fuel_gallons` | no | Fuel at departure, 0–50. Default `0` (empty tank). |
+| `stop_penalty_usd` | no | Skip a stop unless it saves at least this much. Default from settings (`5`); `0` gives the strictly cheapest plan. |
 
-Each field must be 2–200 characters of letters, digits, spaces and common address punctuation (`. , ' # & ( ) / -`), contain at least one letter or digit, and origin and destination must differ.
-
-**Response (200)**
+**Response (200, abridged)**
 
 ```json
 {
   "fuel_stops": [
     {
-      "name": "SHEETZ #639",
-      "address": "I-80 Exit 223, Youngstown, OH",
-      "lat": 41.077,
-      "lon": -80.680,
-      "price_per_gallon": 3.059,
-      "gallons": 37.47,
-      "cost": 114.63,
-      "miles_from_last_stop": 374.7
+      "name": "USA TRAVEL CENTER",
+      "address": "I-40, EXIT 48 & US-93, Kingman, AZ",
+      "lat": 35.2198, "lon": -113.9298,
+      "price_per_gallon": 3.399,
+      "gallons": 62.41,
+      "cost": 212.15,
+      "mile_marker": 304.5,
+      "miles_from_last_stop": 304.5,
+      "fuel_on_arrival_gallons": 0.0,
+      "distance_from_route_miles": 0.0
     }
   ],
-  "total_fuel_cost": 762.75,
-  "total_distance_miles": 2797.3,
-  "route_geojson": { "type": "FeatureCollection", "..." },
+  "total_fuel_cost": 851.27,
+  "total_gallons": 279.0,
+  "total_distance_miles": 2790.0,
+  "duration_hours": 41.0,
+  "route_geojson": { "type": "FeatureCollection", "features": ["route", "origin", "destination", "fuel stops"] },
   "google_maps_url": "https://www.google.com/maps/dir/...",
-  "warnings": []
+  "map_url": "/api/route/map/?origin=Los+Angeles%2C+CA&destination=New+York%2C+NY",
+  "warnings": [],
+  "notes": ["No listed station near the origin; fuel for the first 304 miles is billed at the first stop's price ..."],
+  "assumptions": { "mpg": 10.0, "range_miles": 500, "tank_gallons": 50.0, "start_fuel_gallons": 0.0, "detour_miles": 10.0 },
+  "meta": { "external_api_calls": 1, "cached": false, "stations_considered": 367, "compute_ms": 52.3 }
 }
-```
-
-If part of the route has no station within the detour radius anywhere in a full tank's range, the plan can't be completed and `warnings` describes each gap:
-
-```json
-"warnings": [
-  {
-    "from_mile": 0.0,
-    "to_mile": 500.0,
-    "message": "No fuel station within 30 miles of the route between mile 0 and mile 500; the vehicle cannot cover this stretch on one 500-mile tank."
-  }
-]
 ```
 
 **Error responses**
 
 | Status | Cause |
 |--------|-------|
-| 400 | Missing/invalid fields (length, characters, identical endpoints), or address outside the US |
-| 502 | ORS geocoding or routing service unreachable |
+| 400 | Missing or invalid fields, or a location outside the US |
+| 422 | No feasible plan: some stretch has no station within one tank (`warnings` lists each gap) |
+| 502 | The ORS geocoding or routing service is unreachable (API key redacted from the message) |
+
+### `GET /api/route/map/?origin=…&destination=…`
+
+An interactive Leaflet/OpenStreetMap page showing the route, numbered fuel stops and the cost breakdown. It reuses the cached plan, so it makes no extra API calls.
 
 ### `GET /api/health/`
 
-Round-trips a value through the cache. Returns `200 {"status": "ok", "cache": "ok"}` when the cache is reachable, `503 {"status": "degraded", "cache": "unreachable"}` otherwise. No authentication required.
+Round-trips a value through the cache. Returns `200 {"status": "ok", "cache": "ok"}`, or `503 {"status": "degraded", "cache": "unreachable"}`.
 
 ### Interactive docs
 
-With the server running, open [http://localhost:8000/api/docs/](http://localhost:8000/api/docs/) for the Scalar UI, or [http://localhost:8000/api/schema/](http://localhost:8000/api/schema/) for the raw OpenAPI schema.
+[http://localhost:8000/api/docs/](http://localhost:8000/api/docs/) serves the Scalar UI; [/api/schema/](http://localhost:8000/api/schema/) serves the OpenAPI schema.
 
 ---
 
@@ -191,73 +189,65 @@ With the server running, open [http://localhost:8000/api/docs/](http://localhost
 
 ```
 routing/
-  views.py        — RouteView: parallel geocode → route → plan_stops → response; HealthView
-  ors_client.py   — ORS geocoding + directions, with Redis-backed cache
-  serializers.py  — Request/response validation and shaping
+  views.py        build_plan(): resolve → route → plan_stops → response (+ plan cache); map page; health
+  ors_client.py   offline-first resolve(), ORS geocoding + directions with Redis cache, API-call counter
+  serializers.py  request validation and response shaping
+  templates/routing/map.html   Leaflet map
 
 fuel/
-  loader.py       — Reads fuel_prices.csv once, caches result in-process
-  geocoder.py     — city_coords.json lookup for stations without lat/lon columns
-  optimizer.py    — plan_stops(): sliding-window fuel cost optimizer
+  loader.py       reads fuel_prices.csv once: US-only, lowest price per stop
+  geocoder.py     city_coords.json lookup + "City, ST" parsing
+  optimizer.py    corridor KD-tree, optimal greedy, stop-penalty cleanup, plan_stops()
 ```
 
-### Optimizer algorithm
-
-The optimizer walks the route in 500-mile windows (truck tank range). In each window's **refuel zone** (miles 350–500 of that window), it:
-
-1. Collects the route waypoints in that zone
-2. Computes a bounding box around those waypoints, expanded by the 30-mile detour radius
-3. Uses a **binary search on a lat-sorted station list** to extract only the ~50–200 candidate stations in that box, instead of scanning all 6,600+
-4. Runs haversine checks only on the candidates to find the cheapest reachable station
-
-If the refuel zone has no station, it falls back to the cheapest station anywhere between the last stop and the end of the tank's range. If even that window is empty, it records a `warnings` entry for the gap and resumes planning from the end of the range.
-
-This reduces the inner loop from O(waypoints × 6,600) to O(waypoints × ~100), making `plan_stops` complete in ~15ms.
-
-### Caching strategy
-
-Two layers:
+### Caching
 
 | Layer | Scope | What's cached |
 |-------|-------|---------------|
-| Redis (`django-redis`) | Shared, survives restarts | ORS geocoding results, full route GeoJSON — 24h TTL |
-| `lru_cache` in `fuel/loader.py` | In-process | Parsed fuel station list — lives for the process lifetime |
+| Redis (`django-redis`) | Shared, survives restarts | ORS geocoding results and routes (24 h), finished plans (`PLAN_CACHE_SECONDS`) |
+| Process memory | Per worker | Parsed stations and their numpy/KD-tree index, warmed in `wsgi.py` |
 
-If Redis is unavailable the cache block in `settings.py` falls back to Django's `LocMemCache`, so the app degrades gracefully without crashing.
+If Redis is down, `IGNORE_EXCEPTIONS` keeps requests working without the cache.
 
 ---
 
-## Assignment Requirements — How Each Is Met
+## Assignment Requirements: How Each Is Met
 
 | Requirement | Implementation |
 |-------------|----------------|
-| Accept origin + destination | `RouteRequestSerializer` validates both fields on every request |
-| Fetch a driving route | Single `POST /v2/directions/driving-car/geojson` call to ORS per unique route |
-| Find cheapest fuel stops | `plan_stops()` in `fuel/optimizer.py` — sliding 500-mile window, cheapest station within 30 miles |
-| Use provided CSV data | `fuel/loader.py` reads `fuel_prices.csv`, deduplicates by OPIS ID, resolves city-level coords from `city_coords.json` |
-| Return total fuel cost | Summed from `gallons × price` across all stops |
-| Return route GeoJSON | Passed through directly from ORS response |
-| US-only validation | `ors_client.geocode()` checks `country_a == 'USA'` in the ORS response; non-US addresses return a descriptive 400 |
-| Single routing API call | One `get_route()` call per request; subsequent calls for the same pair are served from Redis |
-| Proximity-based selection | Haversine distance check, max 30-mile detour (`MAX_STATION_DETOUR_MILES` setting) |
-| Performance | Parallel geocoding + Redis cache reduces repeat-request latency from ~3.5s to ~100ms |
+| Start and finish within the USA | `RouteRequestSerializer` validates both. City lookup is US-only, and ORS geocoding checks `country_a == 'USA'` (otherwise 400). |
+| Map of the route | `route_geojson` (route line + stops), `google_maps_url`, and the `/api/route/map/` page |
+| Cost-effective fuel stops | `fuel/optimizer.py`: provably optimal greedy, LP-verified, with a configurable stop penalty |
+| 500-mile range, multiple stops | Tank = range ÷ MPG. No leg exceeds the range; impossible gaps return 422. |
+| Total fuel cost at 10 MPG | `total_fuel_cost` and `total_gallons`, covering every gallon of the trip |
+| Use the provided fuel prices | `fuel/loader.py` reads `fuel_prices.csv` (US-only, lowest price per stop) |
+| Free map/routing API | OpenRouteService (free tier) for directions, plus OpenStreetMap tiles for the map page |
+| Latest stable Django | Django 6.1.4 |
+| Fast | Offline geocoding, in-memory KD-tree, ~50 ms planning, Redis-cached routes and plans |
+| Few routing API calls | **1** call per new route (reported in `meta.external_api_calls`), 0 for repeats |
 
 ---
 
 ## Configuration
 
-Vehicle assumptions are set in `settings.py` and can be overridden via environment variables:
+All settings are optional environment variables (see `.env.example`):
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
-| `VEHICLE_RANGE_MILES` | 500 | Full-tank range in miles |
-| `VEHICLE_MPG` | 10 | Fuel efficiency (mpg) |
-| `REFUEL_LOWER_PERCENT` | 0.70 | Start looking for fuel at 70% of range |
-| `MAX_STATION_DETOUR_MILES` | 30 | Max acceptable detour to a station |
+| `ORS_API_KEY` | | Required for routing |
+| `ORS_PROFILE` | `driving-car` | ORS profile; `driving-hgv` gives truck-legal routes |
+| `VEHICLE_RANGE_MILES` | 500 | Full-tank range |
+| `VEHICLE_MPG` | 10 | Fuel efficiency |
+| `MAX_STATION_DETOUR_MILES` | 10 | Max distance from the route for a station |
+| `STOP_PENALTY_USD` | 5 | Minimum saving that justifies an extra stop (0 = pure optimum) |
+| `FIRST_STOP_WINDOW_MILES` | 50 | With an empty tank, the first stop is within this many miles of the nearest station |
+| `PLAN_CACHE_SECONDS` | 3600 | How long a finished plan is cached |
+| `REDIS_URL` | | Shared cache; leave empty for the in-process cache |
+| `LOG_LEVEL` | `INFO` | Level for the `routing` and `fuel` loggers |
 
 ### Logging
 
-The `routing` and `fuel` loggers write one JSON object per line to stderr (`fuel_route_api/log_format.py`), including any `extra=` fields. Set the level with the `LOG_LEVEL` environment variable (default `INFO`). Upstream errors are logged with the ORS API key redacted.
+The `routing` and `fuel` loggers write one JSON object per line to stderr (`fuel_route_api/log_format.py`), including any `extra=` fields. Upstream errors are logged with the ORS API key redacted.
 
 ---
 
@@ -265,10 +255,12 @@ The `routing` and `fuel` loggers write one JSON object per line to stderr (`fuel
 
 | Package | Purpose |
 |---------|---------|
-| `Django` | Web framework |
+| `Django` 6.1 | Web framework |
 | `djangorestframework` | API views, serializers, validation |
-| `drf-spectacular` | OpenAPI schema generation |
+| `drf-spectacular` | OpenAPI schema |
 | `django-redis` | Redis cache backend |
 | `requests` | ORS HTTP calls |
+| `numpy`, `scipy` | Vectorised geometry and the KD-tree corridor search |
+| `shapely` | Route simplification for compact map GeoJSON |
 | `gunicorn` | Production WSGI server (Docker image) |
 | `python-decouple` | `.env` config loading |
