@@ -108,12 +108,18 @@ else:
 
 # OpenRouteService
 ORS_API_KEY = config('ORS_API_KEY', default='')
+ORS_PROFILE = config('ORS_PROFILE', default='driving-car')  # or driving-hgv for truck routing
 
 # Vehicle assumptions (overridable via environment)
 VEHICLE_RANGE_MILES       = config('VEHICLE_RANGE_MILES', default=500, cast=int)
 VEHICLE_MPG               = config('VEHICLE_MPG', default=10, cast=float)
-REFUEL_LOWER_PERCENT      = config('REFUEL_LOWER_PERCENT', default=0.70, cast=float)  # start looking at 70 % of range
-MAX_STATION_DETOUR_MILES  = config('MAX_STATION_DETOUR_MILES', default=30, cast=int)
+# Stations are placed at their city's centre, so allow some slack around the route.
+MAX_STATION_DETOUR_MILES  = config('MAX_STATION_DETOUR_MILES', default=10, cast=float)
+# Skip a stop unless it saves at least this much; 0 returns the strictly cheapest plan.
+STOP_PENALTY_USD          = config('STOP_PENALTY_USD', default=5, cast=float)
+# With an empty tank, the first stop is within this many miles of the nearest station.
+FIRST_STOP_WINDOW_MILES   = config('FIRST_STOP_WINDOW_MILES', default=50, cast=float)
+PLAN_CACHE_SECONDS        = config('PLAN_CACHE_SECONDS', default=3600, cast=int)
 
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE     = 'UTC'

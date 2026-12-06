@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fuel route{% if ok %}: {{ origin }} to {{ destination }}{% endif %}</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <style>
+    html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+    #map { position: absolute; inset: 0 360px 0 0; }
+    aside { position: absolute; top: 0; right: 0; bottom: 0; width: 360px; overflow-y: auto;
+            box-sizing: border-box; padding: 16px; background: #fafafa; border-left: 1px solid #ddd; }
+    h1 { font-size: 16px; margin: 0 0 4px; }
+    .total { font-size: 28px; font-weight: 700; margin: 12px 0 2px; }
+    .muted { color: #666; font-size: 13px; }
+    ol { padding-left: 20px; } li { margin-bottom: 10px; font-size: 14px; }
+    .err { padding: 24px; color: #a00; }
+    @media (max-width: 800px) { #map { inset: 0 0 45% 0; } aside { top: 55%; width: 100%; } }
+  </style>
+</head>
+<body>
+{% if ok %}
+  <div id="map"></div>
+  <aside>
+    <h1>{{ origin }} → {{ destination }}</h1>
+    <div class="muted">{{ plan.total_distance_miles }} mi{% if plan.duration_hours %} · {{ plan.duration_hours }} h driving{% endif %}</div>
+    <div class="total">${{ plan.total_fuel_cost|floatformat:2 }}</div>
+    <div class="muted">{{ plan.total_gallons|floatformat:1 }} gal · avg ${{ avg_price|floatformat:3 }}/gal ·
+      {{ plan.fuel_stops|length }} stop{{ plan.fuel_stops|length|pluralize }}</div>
+    {% for note in plan.notes %}<p class="muted"><i>{{ note }}</i></p>{% endfor %}
+    <ol>
+      {% for s in plan.fuel_stops %}
+        <li><b>{{ s.name }}</b><br>
+          <span class="muted">{{ s.address }} · mile {{ s.mile_marker }}</span><br>
+          {{ s.gallons|floatformat:2 }} gal × ${{ s.price_per_gallon|floatformat:3 }} = <b>${{ s.cost|floatformat:2 }}</b></li>
+      {% endfor %}
+    </ol>
+  </aside>
+  {{ plan|json_script:"plan-data" }}
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script>
+    const plan = JSON.parse(document.getElementById("plan-data").textContent);
+    const map = L.map("map");
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 18, attribution: "&copy; OpenStreetMap contributors"
+    }).addTo(map);
+    const layer = L.geoJSON(plan.route_geojson, {
+      style: { color: "#2563eb", weight: 5, opacity: 0.8 },
+      pointToLayer: (f, latlng) => {
+        const p = f.properties;
+        if (p.kind === "fuel_stop") {
+          return L.marker(latlng, { icon: L.divIcon({ className: "", html:
+            `<div style="background:#16a34a;color:#fff;border-radius:50%;width:24px;height:24px;
+              display:flex;align-items:center;justify-content:center;font:600 12px system-ui;
+              border:2px solid #fff;box-shadow:0 1px 3px #0006">${p.stop_number}</div>`,
+            iconSize: [24, 24], iconAnchor: [12, 12] }) })
+            .bindPopup(`<b>${p.name}</b><br>${p.address}<br>$${p.price_per_gallon}/gal<br>` +
+                       `${p.gallons.toFixed(2)} gal = $${p.cost.toFixed(2)}`);
+        }
+        return L.circleMarker(latlng, { radius: 8, color: "#fff", weight: 2, fillOpacity: 1,
+          fillColor: p.kind === "origin" ? "#111" : "#dc2626" }).bindPopup(p.label);
+      }
+    }).addTo(map);
+    map.fitBounds(layer.getBounds(), { padding: [30, 30] });
+  </script>
+{% else %}
+  <div class="err"><h1>Could not plan this route</h1><pre>{{ plan_json }}</pre></div>
+{% endif %}
+</body>
+</html>

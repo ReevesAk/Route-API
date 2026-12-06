@@ -5,7 +5,7 @@ from django.conf import settings
 from django.core.cache import cache
 from django.test import SimpleTestCase
 
-from routing.ors_client import geocode, get_route
+from routing.ors_client import api_calls, geocode, get_route, resolve
 
 
 def _resp(payload, status_code=200):
@@ -127,3 +127,36 @@ class GetRouteTests(SimpleTestCase):
         mock_post.return_value = _resp({}, status_code=500)
         with self.assertRaises(requests.exceptions.HTTPError):
             get_route((40.71, -74.01), (34.05, -118.24))
+
+    @patch('routing.ors_client.requests.post')
+    def test_requests_miles_and_configured_profile(self, mock_post):
+        mock_post.return_value = _resp(ROUTE)
+        with self.settings(ORS_PROFILE='driving-hgv'):
+            get_route((40.71, -74.01), (34.05, -118.24))
+        self.assertIn('/v2/directions/driving-hgv/geojson', mock_post.call_args.args[0])
+        self.assertEqual(mock_post.call_args.kwargs['json']['units'], 'mi')
+
+
+class ResolveTests(SimpleTestCase):
+    """City inputs resolve offline; only other inputs cost an ORS geocoding call."""
+
+    def setUp(self):
+        cache.clear()
+
+    @patch('routing.ors_client.requests.get')
+    def test_city_state_resolves_without_api_call(self, mock_get):
+        token = api_calls.set(0)
+        self.addCleanup(api_calls.reset, token)
+        lat, lon = resolve('Chicago, IL')
+        self.assertAlmostEqual(lat, 41.85, delta=0.1)
+        mock_get.assert_not_called()
+        self.assertEqual(api_calls.get(), 0)
+
+    @patch('routing.ors_client.requests.get')
+    def test_street_address_falls_back_to_ors_and_is_counted(self, mock_get):
+        mock_get.return_value = _resp({'features': [_feature(-77.04, 38.90)]})
+        token = api_calls.set(0)
+        self.addCleanup(api_calls.reset, token)
+        self.assertEqual(resolve('1600 Pennsylvania Ave NW'), (38.90, -77.04))
+        self.assertEqual(api_calls.get(), 1)
+        self.assertEqual(mock_get.call_args.kwargs['params']['boundary.country'], 'USA')

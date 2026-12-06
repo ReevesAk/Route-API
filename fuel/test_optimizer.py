@@ -1,214 +1,240 @@
+import random
+from itertools import pairwise
 from unittest.mock import patch
 
-from django.test import TestCase, override_settings
+import numpy as np
+from django.test import SimpleTestCase, override_settings
+from scipy.optimize import linprog
 
-from fuel.optimizer import plan_stops
+from fuel import optimizer
+from fuel.optimizer import (
+    Candidate,
+    InfeasibleRouteError,
+    optimal_plan,
+    plan_stops,
+    with_stop_penalty,
+)
 
-# Compact route: ~800 miles straight north (lon fixed at 0)
-# 1 degree latitude ≈ 69 miles
-STRAIGHT_COORDS = [[0.0, float(i)] for i in range(12)]  # 0 → 11 °N, ~759 mi
+VEHICLE = dict(VEHICLE_RANGE_MILES=500, VEHICLE_MPG=10, MAX_STATION_DETOUR_MILES=30,
+               STOP_PENALTY_USD=0, FIRST_STOP_WINDOW_MILES=50)
 
-
-def _make_station(lat, lon, price, sid='1', name='Test Stop', city='Testville', state='TX'):
-    return {'id': sid, 'name': name, 'address': '1 Main St',
-            'city': city, 'state': state, 'lat': lat, 'lon': lon, 'price': price}
-
-
-
-# ---------------------------------------------------------------------------
-# 8–12  OptimizerTests  (all offline, stations passed directly)
-# ---------------------------------------------------------------------------
-
-class OptimizerTests(TestCase):
-
-    def test_empty_route_returns_no_stops(self):
-        self.assertEqual(plan_stops([], stations=[_make_station(0.0, 0.0, 3.0)]), ([], 0.0, []))
-
-    def test_single_point_route_returns_no_stops(self):
-        self.assertEqual(plan_stops([[0.0, 0.0]], stations=[]), ([], 0.0, []))
-
-    def test_short_route_no_stops_needed(self):
-        # 3-point route totalling ~276 miles (well within 500-mile range)
-        coords = [[0.0, 0.0], [0.0, 2.0], [0.0, 4.0]]
-        stops, total, _ = plan_stops(coords, stations=[
-            _make_station(lat=2.0, lon=0.0, price=3.50),
-        ])
-        self.assertEqual(stops, [])
-
-    @override_settings(VEHICLE_RANGE_MILES=500, VEHICLE_MPG=10,
-                       REFUEL_LOWER_PERCENT=0.70, MAX_STATION_DETOUR_MILES=30)
-    def test_one_stop_needed(self):
-        # ~759-mile route needs 1 stop; station at 6°N ≈ mile 414, lon=0.1 ≈ 7 mi from route
-        station = _make_station(lat=6.0, lon=0.1, price=3.50)
-        stops, total, _ = plan_stops(STRAIGHT_COORDS, stations=[station])
-        self.assertEqual(len(stops), 1)
-        self.assertEqual(stops[0]['price_per_gallon'], 3.50)
-
-    @override_settings(VEHICLE_RANGE_MILES=500, VEHICLE_MPG=10,
-                       REFUEL_LOWER_PERCENT=0.70, MAX_STATION_DETOUR_MILES=30)
-    def test_picks_cheapest_station(self):
-        cheap  = _make_station(lat=6.0, lon=0.1, price=3.10, sid='cheap')
-        pricey = _make_station(lat=6.1, lon=0.1, price=3.90, sid='pricey')
-        stops, _, _ = plan_stops(STRAIGHT_COORDS, stations=[pricey, cheap])
-        self.assertEqual(stops[0]['price_per_gallon'], 3.10)
-
-    @override_settings(VEHICLE_RANGE_MILES=500, VEHICLE_MPG=10,
-                       REFUEL_LOWER_PERCENT=0.70, MAX_STATION_DETOUR_MILES=30)
-    def test_stop_fields_present(self):
-        station = _make_station(lat=6.0, lon=0.1, price=3.50)
-        stops, _, _ = plan_stops(STRAIGHT_COORDS, stations=[station])
-        required = {'name', 'address', 'lat', 'lon', 'price_per_gallon',
-                    'gallons', 'cost', 'miles_from_last_stop'}
-        self.assertTrue(required.issubset(stops[0].keys()))
-
-    @override_settings(VEHICLE_RANGE_MILES=500, VEHICLE_MPG=10,
-                       REFUEL_LOWER_PERCENT=0.70, MAX_STATION_DETOUR_MILES=30)
-    def test_total_distance_positive(self):
-        _, total, _ = plan_stops(STRAIGHT_COORDS, stations=[])
-        self.assertGreater(total, 0)
+# Due north along lon 0: one degree of latitude is ~69.1 miles.
+STRAIGHT_COORDS = [[0.0, float(lat)] for lat in range(0, 11)]    # ~691 mi
+LONG_COORDS     = [[0.0, float(lat)] for lat in range(0, 23)]    # ~1520 mi
 
 
-# ~1520-mile route straight north along the prime meridian (1° lat ≈ 69.1 mi)
-LONG_COORDS = [[0.0, float(i)] for i in range(23)]
+def _station(lat, lon=0.05, price=3.50, sid='1', name=None):
+    return {'id': sid, 'name': name or f'Stop {sid}', 'address': '1 Hwy', 'city': 'Town',
+            'state': 'TX', 'lat': lat, 'lon': lon, 'price': price}
 
-VEHICLE = dict(VEHICLE_RANGE_MILES=500, VEHICLE_MPG=10,
-               REFUEL_LOWER_PERCENT=0.70, MAX_STATION_DETOUR_MILES=30)
+
+def lp_optimum(stations, total, cap, mpg, f0):
+    """Exact optimum via linear programming: fuel is a continuous quantity."""
+    stations = sorted(stations, key=lambda s: s.mile)
+    n = len(stations)
+    if n == 0:
+        return 0.0 if f0 * mpg >= total else None
+    A, b = [], []
+    for j, s in enumerate(stations):
+        A.append([-1.0 if i < j else 0.0 for i in range(n)])   # arrive with >= 0 fuel
+        b.append(f0 - s.mile / mpg)
+        A.append([1.0 if i <= j else 0.0 for i in range(n)])   # never exceed the tank
+        b.append(cap - f0 + s.mile / mpg)
+    A.append([-1.0] * n)                                        # reach the destination
+    b.append(f0 - total / mpg)
+    res = linprog([s.price for s in stations], A_ub=A, b_ub=b, bounds=[(0, None)] * n, method='highs')
+    return res.fun if res.success else None
+
+
+class OptimalPlanTests(SimpleTestCase):
+    """The pure optimizer on stations at known mile markers."""
+
+    def test_short_trip_with_full_tank_needs_no_stops(self):
+        plan = optimal_plan([Candidate(100, 3.0)], 300, start_fuel=50)
+        self.assertEqual(plan.stops, [])
+        self.assertEqual(plan.total_cost, 0)
+
+    def test_empty_tank_buys_all_trip_fuel(self):
+        plan = optimal_plan([Candidate(0, 3.0), Candidate(250, 4.0)], 400)
+        self.assertAlmostEqual(plan.total_gallons, 40.0)
+        self.assertAlmostEqual(plan.total_cost, 120.0)
+
+    def test_buys_just_enough_to_reach_cheaper_station(self):
+        plan = optimal_plan([Candidate(0, 4.0), Candidate(100, 3.0)], 500)
+        self.assertEqual([round(s.gallons, 6) for s in plan.stops], [10.0, 40.0])
+        self.assertAlmostEqual(plan.total_cost, 10 * 4 + 40 * 3)
+
+    def test_fills_up_before_expensive_stretch(self):
+        plan = optimal_plan([Candidate(0, 3.0), Candidate(400, 5.0), Candidate(600, 3.5)], 900)
+        self.assertAlmostEqual(plan.stops[0].gallons, 50.0)
+        self.assertAlmostEqual(plan.total_cost, 50 * 3.0 + 10 * 5.0 + 30 * 3.5)
+
+    def test_lead_miles_to_first_stop_are_billed(self):
+        plan = optimal_plan([Candidate(20, 3.0)], 300)
+        self.assertAlmostEqual(plan.total_gallons, 30.0)
+
+    def test_first_stop_window_starts_at_nearest_station(self):
+        plan = optimal_plan([Candidate(120, 3.0), Candidate(160, 2.0)], 300)
+        self.assertEqual(plan.stops[0].candidate.mile, 160)
+        self.assertAlmostEqual(plan.total_gallons, 30.0)
+
+    def test_gap_longer_than_range_is_infeasible(self):
+        with self.assertRaises(InfeasibleRouteError):
+            optimal_plan([Candidate(0, 3.0), Candidate(520, 3.0)], 900)
+        with self.assertRaises(InfeasibleRouteError):
+            optimal_plan([Candidate(520, 3.0)], 900)
+
+    def test_start_fuel_outside_tank_is_rejected(self):
+        with self.assertRaises(ValueError):
+            optimal_plan([Candidate(0, 3.0)], 100, start_fuel=60)
+
+    def test_stop_penalty_drops_tiny_top_ups(self):
+        # The pure optimum stops at mile 480 for 2 gal only to reach a 1c-cheaper station.
+        stations = [Candidate(0, 3.00), Candidate(480, 3.40), Candidate(520, 3.39)]
+        pure = optimal_plan(stations, 970)
+        merged = with_stop_penalty(stations, 970, penalty=5)
+        self.assertEqual(len(pure.stops), 3)
+        self.assertAlmostEqual(pure.stops[1].gallons, 2.0)
+        self.assertEqual(len(merged.stops), 2)
+        self.assertLessEqual(merged.total_cost - pure.total_cost, 5)
+        self.assertAlmostEqual(merged.total_gallons, pure.total_gallons)
+
+    def test_matches_linear_programming_with_fuel_on_board(self):
+        rng = random.Random(42)
+        for _ in range(300):
+            total = rng.uniform(300, 3000)
+            stations = [Candidate(rng.uniform(0, total), round(rng.uniform(2.7, 4.5), 3))
+                        for _ in range(rng.randint(5, 60))]
+            f0 = rng.choice([50.0, rng.uniform(5, 50)])
+            expected = lp_optimum(stations, total, 50, 10, f0)
+            try:
+                got = optimal_plan(stations, total, start_fuel=f0).total_cost
+            except InfeasibleRouteError:
+                got = None
+            if expected is None:
+                self.assertIsNone(got)
+            else:
+                self.assertAlmostEqual(got, expected, places=6)
+
+    def test_matches_linear_programming_from_empty_tank(self):
+        rng = random.Random(7)
+        for _ in range(150):
+            total = rng.uniform(300, 2500)
+            stations = [Candidate(rng.uniform(0, total), round(rng.uniform(2.7, 4.5), 3))
+                        for _ in range(rng.randint(5, 50))]
+            stations.append(Candidate(rng.uniform(0, 50), round(rng.uniform(2.7, 4.5), 3)))
+            window = min(s.mile for s in stations) + 50
+            best = None
+            for first in (s for s in stations if s.mile <= window):
+                shifted = [Candidate(s.mile - first.mile, s.price) for s in stations if s.mile >= first.mile]
+                rest = lp_optimum(shifted, total - first.mile, 50, 10, 0.0)
+                if rest is not None:
+                    cost = rest + first.mile / 10 * first.price
+                    best = cost if best is None else min(best, cost)
+            try:
+                got = optimal_plan(stations, total).total_cost
+            except InfeasibleRouteError:
+                got = None
+            if best is None:
+                self.assertIsNone(got)
+            else:
+                self.assertAlmostEqual(got, best, places=6)
 
 
 @override_settings(**VEHICLE)
-class OptimizerBehaviourTests(TestCase):
+class PlanStopsTests(SimpleTestCase):
+    """plan_stops: corridor search + optimizer + response shaping."""
 
-    def test_long_route_needs_multiple_stops(self):
-        stations = [_make_station(float(lat), 0.05, 3.50, sid=str(lat)) for lat in range(23)]
-        stops, total, _ = plan_stops(LONG_COORDS, stations=stations)
-        self.assertEqual(len(stops), 3)
-        self.assertAlmostEqual(total, 1520.0, delta=2)
+    def test_empty_or_single_point_route_returns_no_stops(self):
+        self.assertEqual(plan_stops([], stations=[]).stops, [])
+        self.assertEqual(plan_stops([[0.0, 0.0]], stations=[]).stops, [])
+
+    def test_picks_cheapest_reachable_station(self):
+        stations = [_station(1.0, price=3.80, sid='a'), _station(2.0, price=3.10, sid='b'),
+                    _station(7.0, price=3.90, sid='c')]
+        plan = plan_stops(STRAIGHT_COORDS, stations=stations)
+        # Empty tank: buy at 'a' (only station near the start) just enough to reach cheaper 'b',
+        # fill up at 'b', and top up the remainder at pricey 'c'.
+        self.assertEqual([s['name'] for s in plan.stops], ['Stop a', 'Stop b', 'Stop c'])
+        self.assertAlmostEqual(plan.stops[0]['gallons'], 13.8, delta=0.2)  # 69 mi lead + 69 mi
+        self.assertAlmostEqual(plan.stops[1]['gallons'], 50.0)
+        self.assertAlmostEqual(plan.total_gallons, plan.total_miles / 10, places=1)
+        self.assertAlmostEqual(plan.total_cost, sum(s['cost'] for s in plan.stops), places=1)
+
+    def test_stop_fields_present(self):
+        plan = plan_stops(STRAIGHT_COORDS, stations=[_station(0.5), _station(5.0, sid='2')])
+        expected = {'name', 'address', 'lat', 'lon', 'price_per_gallon', 'gallons', 'cost', 'mile_marker',
+                    'miles_from_last_stop', 'fuel_on_arrival_gallons', 'distance_from_route_miles'}
+        self.assertEqual(set(plan.stops[0]), expected)
+        self.assertEqual(plan.stops[0]['address'], '1 Hwy, Town, TX')
 
     def test_no_leg_exceeds_vehicle_range(self):
-        stations = [_make_station(float(lat), 0.05, 3.50, sid=str(lat)) for lat in range(23)]
-        stops, _, _ = plan_stops(LONG_COORDS, stations=stations)
-        for stop in stops:
-            self.assertLessEqual(stop['miles_from_last_stop'], 500)
-            self.assertGreaterEqual(stop['miles_from_last_stop'], 350)
-
-    def test_cheaper_station_before_refuel_zone_is_ignored(self):
-        early_cheap = _make_station(lat=2.0, lon=0.05, price=2.00, sid='early')  # mile ~138
-        in_zone     = _make_station(lat=6.0, lon=0.05, price=3.80, sid='zone')   # mile ~415
-        stops, _, _ = plan_stops(STRAIGHT_COORDS, stations=[early_cheap, in_zone])
-        self.assertEqual([s['price_per_gallon'] for s in stops], [3.80])
-
-    def test_unreachable_gap_produces_warning(self):
-        # Nothing within the first 500 miles: the plan can't be completed on
-        # one tank, so it must say so instead of pretending to refuel.
-        stations = [_make_station(12.0, 0.05, 3.40, sid='a'), _make_station(13.0, 0.05, 3.30, sid='b')]
-        # The route also has no station in the 500 miles after the last stop
-        # at 13°N (~898 mi), so a second gap is reported from there.
+        stations = [_station(float(lat), price=3.0 + (lat % 3) / 10, sid=str(lat)) for lat in range(23)]
         plan = plan_stops(LONG_COORDS, stations=stations)
-        self.assertEqual(len(plan.warnings), 2)
-        first, second = plan.warnings
-        self.assertEqual((first['from_mile'], first['to_mile']), (0.0, 500.0))
-        self.assertIn('No fuel station', first['message'])
-        self.assertAlmostEqual(second['from_mile'], 898.2, delta=1)
-        self.assertAlmostEqual(second['to_mile'], second['from_mile'] + 500, delta=0.2)
+        marks = [0] + [s['mile_marker'] for s in plan.stops] + [plan.total_miles]
+        self.assertTrue(all(b - a <= 500.01 for a, b in pairwise(marks)))
+        self.assertGreaterEqual(len(plan.stops), 3)
 
-    def test_planning_resumes_after_gap_at_end_of_range(self):
-        # After the gap the search resumes from mile 500 (where the tank runs
-        # dry), so the next window (miles 500-1000) reaches both stations.
-        stations = [_make_station(12.0, 0.05, 3.40, sid='a'), _make_station(13.0, 0.05, 3.30, sid='b')]
-        plan = plan_stops(LONG_COORDS, stations=stations)
-        self.assertEqual(plan.stops[0]['price_per_gallon'], 3.30)
+    def test_uses_road_distance_from_routing_api(self):
+        plan = plan_stops(STRAIGHT_COORDS, stations=[_station(0.2), _station(5.0, sid='2')],
+                          total_miles=720.0)
+        self.assertEqual(plan.total_miles, 720.0)
+        self.assertAlmostEqual(plan.total_gallons, 72.0)
 
-    def test_feasible_plan_has_no_warnings(self):
-        stations = [_make_station(float(lat), 0.05, 3.50, sid=str(lat)) for lat in range(23)]
-        self.assertEqual(plan_stops(LONG_COORDS, stations=stations).warnings, [])
+    def test_station_outside_detour_is_ignored(self):
+        near = _station(0.3, lon=0.40, sid='near')    # ~28 mi east
+        far = _station(0.3, lon=0.50, price=1.0, sid='far')  # ~35 mi east, cheaper
+        plan = plan_stops(STRAIGHT_COORDS[:6], stations=[near, far])
+        self.assertEqual([s['name'] for s in plan.stops], ['Stop near'])
+        self.assertAlmostEqual(plan.stops[0]['distance_from_route_miles'], 27.6, delta=0.5)
 
-    def test_falls_back_to_earlier_station_when_zone_is_empty(self):
-        # Nothing in the 350-500 mile zone, but a station at ~207 mi is reachable:
-        # stopping early beats running dry.
-        early = _make_station(lat=3.0, lon=0.05, price=3.60)
-        stops, _, _ = plan_stops(STRAIGHT_COORDS, stations=[early])
-        self.assertEqual(len(stops), 1)
-        self.assertAlmostEqual(stops[0]['miles_from_last_stop'], 207.3, delta=1)
+    def test_detour_widens_with_latitude(self):
+        route = [[0.0, float(lat)] for lat in range(44, 51)]
+        within = plan_stops(route, stations=[_station(44.5, lon=0.55)])  # ~27 mi east at 44.5N
+        self.assertEqual(len(within.stops), 1)
+        with self.assertRaises(InfeasibleRouteError):
+            plan_stops(route, stations=[_station(44.5, lon=0.75)])      # ~37 mi east
 
-    def test_fallback_picks_cheapest_reachable_station(self):
-        a = _make_station(lat=2.0, lon=0.05, price=3.90, sid='a')
-        b = _make_station(lat=4.0, lon=0.05, price=3.20, sid='b')
-        stops, _, _ = plan_stops(STRAIGHT_COORDS, stations=[a, b])
-        self.assertEqual(stops[0]['price_per_gallon'], 3.20)
+    def test_unreachable_gap_raises_with_warnings(self):
+        with self.assertRaises(InfeasibleRouteError) as ctx:
+            plan_stops(LONG_COORDS, stations=[_station(0.5)])
+        warning = ctx.exception.warnings[0]
+        self.assertGreater(warning['to_mile'] - warning['from_mile'], 500)
+        self.assertIn('No fuel station within 30 miles', warning['message'])
 
-    def test_station_at_last_stop_is_not_reused(self):
-        # A station sitting exactly at the start must not produce a 0-mile stop.
-        start = _make_station(lat=0.0, lon=0.0, price=1.00)
-        stops, _, _ = plan_stops(STRAIGHT_COORDS, stations=[start])
-        self.assertEqual(stops, [])
+    def test_note_when_first_stop_is_far_from_origin(self):
+        plan = plan_stops(STRAIGHT_COORDS, stations=[_station(3.0), _station(8.0, sid='2')])
+        self.assertEqual(len(plan.notes), 1)
+        self.assertIn('first', plan.notes[0])
 
-    def test_no_stations_anywhere_returns_no_stops(self):
-        stops, total, warnings = plan_stops(LONG_COORDS, stations=[])
-        self.assertEqual(stops, [])
-        self.assertGreater(total, 1500)
-        self.assertEqual([(w['from_mile'], w['to_mile']) for w in warnings],
-                         [(0.0, 500.0), (500.0, 1000.0), (1000.0, 1500.0)])
+    def test_start_fuel_reduces_gallons_bought(self):
+        stations = [_station(1.0), _station(5.0, sid='2')]
+        empty = plan_stops(STRAIGHT_COORDS, stations=stations)
+        full = plan_stops(STRAIGHT_COORDS, stations=stations, start_fuel_gallons=50)
+        self.assertAlmostEqual(empty.total_gallons - full.total_gallons, 50, delta=0.1)
 
-    def test_sparse_route_with_no_waypoint_in_zone_terminates(self):
-        # A single 760-mile segment has no sampled point inside miles 350-500.
-        stops, total, _ = plan_stops([[0.0, 0.0], [0.0, 11.0]], stations=[_make_station(6.0, 0.05, 3.5)])
-        self.assertEqual(stops, [])
-        self.assertAlmostEqual(total, 760.0, delta=2)
-
-    def test_station_just_inside_detour_is_used(self):
-        station = _make_station(lat=6.0, lon=0.43, price=3.50)  # ~29.7 mi at the equator
-        stops, _, _ = plan_stops(STRAIGHT_COORDS, stations=[station])
-        self.assertEqual(len(stops), 1)
-
-    def test_station_just_outside_detour_is_ignored(self):
-        station = _make_station(lat=6.0, lon=0.45, price=3.50)  # ~31.1 mi
-        stops, _, _ = plan_stops(STRAIGHT_COORDS, stations=[station])
-        self.assertEqual(stops, [])
-
-    def test_gallons_and_cost_follow_distance_and_mpg(self):
-        station = _make_station(lat=6.0, lon=0.05, price=3.50)
-        stop = plan_stops(STRAIGHT_COORDS, stations=[station])[0][0]
-        self.assertAlmostEqual(stop['gallons'], stop['miles_from_last_stop'] / 10, delta=0.01)
-        self.assertAlmostEqual(stop['cost'], stop['gallons'] * 3.50, delta=0.02)
-
-    def test_address_joins_non_empty_parts(self):
-        station = _make_station(lat=6.0, lon=0.05, price=3.50, city='', state='OH')
-        stop = plan_stops(STRAIGHT_COORDS, stations=[station])[0][0]
-        self.assertEqual(stop['address'], '1 Main St, OH')
-
-    @override_settings(VEHICLE_RANGE_MILES=1000)
-    def test_longer_range_needs_fewer_stops(self):
-        stations = [_make_station(float(lat), 0.05, 3.50, sid=str(lat)) for lat in range(23)]
-        stops, _, _ = plan_stops(LONG_COORDS, stations=stations)
-        self.assertEqual(len(stops), 1)
+    def test_stop_penalty_setting_and_override(self):
+        stations = [_station(0.0, price=3.01, sid='a'), _station(0.3, price=3.00, sid='b'),
+                    _station(6.0, price=3.5, sid='c')]
+        with override_settings(STOP_PENALTY_USD=5):
+            self.assertEqual(len(plan_stops(STRAIGHT_COORDS, stations=stations).stops), 2)
+        self.assertEqual(len(plan_stops(STRAIGHT_COORDS, stations=stations, stop_penalty_usd=0).stops), 2)
 
     @patch('fuel.optimizer.load_stations')
-    def test_loads_stations_when_none_given(self, mock_load):
-        mock_load.return_value = [_make_station(lat=6.0, lon=0.05, price=3.50)]
-        stops, _, _ = plan_stops(STRAIGHT_COORDS)
+    def test_loads_shared_index_when_no_stations_given(self, mock_load):
+        mock_load.return_value = [_station(0.5), _station(5.0, sid='2')]
+        optimizer._index = None
+        self.addCleanup(setattr, optimizer, '_index', None)
+        plan_stops(STRAIGHT_COORDS)
+        plan_stops(STRAIGHT_COORDS)
         mock_load.assert_called_once()
-        self.assertEqual(len(stops), 1)
 
 
-class DetourLatitudeTests(TestCase):
-    """
-    A degree of longitude shrinks with latitude (~44 mi at 50°N vs ~53 mi at
-    40°N), so the east-west search box must widen further north.
-    """
-
-    @override_settings(VEHICLE_RANGE_MILES=500, VEHICLE_MPG=10,
-                       REFUEL_LOWER_PERCENT=0.70, MAX_STATION_DETOUR_MILES=30)
-    def test_finds_station_due_east_within_detour_at_northern_latitude(self):
-        route = [[0.0, float(lat)] for lat in range(44, 56)]   # 44 → 55 °N
-        station = _make_station(lat=50.0, lon=0.63, price=3.25)  # ~28 mi east of route
-        stops, _, _ = plan_stops(route, stations=[station])
-        self.assertEqual(len(stops), 1)
-        self.assertEqual(stops[0]['price_per_gallon'], 3.25)
-
-    @override_settings(VEHICLE_RANGE_MILES=500, VEHICLE_MPG=10,
-                       REFUEL_LOWER_PERCENT=0.70, MAX_STATION_DETOUR_MILES=30)
-    def test_ignores_station_beyond_detour_at_northern_latitude(self):
-        route = [[0.0, float(lat)] for lat in range(44, 56)]
-        station = _make_station(lat=50.0, lon=0.75, price=3.25)  # ~33 mi east
-        stops, _, _ = plan_stops(route, stations=[station])
-        self.assertEqual(stops, [])
+class GeometryTests(SimpleTestCase):
+    def test_densify_keeps_endpoints_and_spacing(self):
+        coords = np.array([[0.0, 0.0], [0.0, 2.0]])
+        dense, cum = optimizer._densify(coords, step_mi=1.0)
+        self.assertEqual(dense[0].tolist(), [0.0, 0.0])
+        self.assertEqual(dense[-1].tolist(), [0.0, 2.0])
+        self.assertTrue(np.all(np.diff(cum) <= 1.0 + 1e-9))
+        self.assertAlmostEqual(cum[-1], 138.2, delta=0.5)

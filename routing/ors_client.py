@@ -1,12 +1,33 @@
+import contextvars
 import logging
 
 import requests
 from django.conf import settings
 from django.core.cache import cache
 
+from fuel.geocoder import resolve_city
+
 _BASE = 'https://api.openrouteservice.org'
 
 logger = logging.getLogger(__name__)
+
+# Number of real HTTP calls made to ORS while handling the current request.
+api_calls: contextvars.ContextVar[int] = contextvars.ContextVar('ors_api_calls', default=0)
+
+
+def _count_call() -> None:
+    api_calls.set(api_calls.get() + 1)
+
+
+def resolve(text: str) -> tuple[float, float]:
+    """
+    (lat, lon) for a US location. "City, ST" inputs resolve offline from
+    city_coords.json; anything else (street addresses) falls back to ORS geocoding.
+    """
+    coords = resolve_city(text)
+    if coords is not None:
+        return coords
+    return geocode(text)
 
 
 def geocode(text: str) -> tuple[float, float]:
@@ -17,12 +38,14 @@ def geocode(text: str) -> tuple[float, float]:
         return tuple(hit)
 
     logger.info('ORS geocode cache miss', extra={'query': text})
+    _count_call()
     resp = requests.get(
         f'{_BASE}/geocode/search',
         params={
-            'api_key': settings.ORS_API_KEY,
-            'text'   : text,
-            'size'   : 1,
+            'api_key'        : settings.ORS_API_KEY,
+            'text'           : text,
+            'size'           : 1,
+            'boundary.country': 'USA',
         },
         timeout=10,
     )
@@ -49,25 +72,27 @@ def geocode(text: str) -> tuple[float, float]:
 
 def get_route(origin: tuple[float, float], dest: tuple[float, float]) -> dict:
     """
-    Fetch a driving route from ORS Directions API.
+    Fetch a driving route from ORS Directions API — the one external call per new route.
     origin / dest are (lat, lon) tuples.
-    Returns a GeoJSON FeatureCollection with LineString geometry.
+    Returns a GeoJSON FeatureCollection with LineString geometry and a distance/duration summary.
     """
-    key = f'ors:route:{origin[0]:.6f},{origin[1]:.6f}:{dest[0]:.6f},{dest[1]:.6f}'
+    profile = getattr(settings, 'ORS_PROFILE', 'driving-car')
+    key = f'ors:route:{profile}:{origin[0]:.5f},{origin[1]:.5f}:{dest[0]:.5f},{dest[1]:.5f}'
     hit = cache.get(key)
     if hit is not None:
         return hit
 
     logger.info('ORS route cache miss', extra={'origin': origin, 'dest': dest})
+    _count_call()
     o_lat, o_lon = origin
     d_lat, d_lon = dest
     resp = requests.post(
-        f'{_BASE}/v2/directions/driving-car/geojson',
+        f'{_BASE}/v2/directions/{profile}/geojson',
         headers={
             'Authorization': settings.ORS_API_KEY,
             'Content-Type' : 'application/json',
         },
-        json={'coordinates': [[o_lon, o_lat], [d_lon, d_lat]]},
+        json={'coordinates': [[o_lon, o_lat], [d_lon, d_lat]], 'instructions': False, 'units': 'mi'},
         timeout=30,
     )
     resp.raise_for_status()

@@ -1,20 +1,25 @@
+import hashlib
+import json
 import logging
 import re
+import time
 import urllib.parse
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 
 import requests
+from django.conf import settings
 from django.core.cache import cache
-from drf_spectacular.utils import extend_schema
+from django.shortcuts import render
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from shapely.geometry import LineString
 
-from fuel.optimizer import plan_stops
+from fuel.optimizer import InfeasibleRouteError, plan_stops
 
-from .ors_client import geocode, get_route
+from . import ors_client
 from .serializers import HealthResponseSerializer, RouteRequestSerializer, RouteResponseSerializer
 
 logger = logging.getLogger(__name__)
@@ -46,6 +51,123 @@ def _cache_ok() -> bool:
         return False
 
 
+def _simplify(coords: list, tolerance_deg: float = 0.0005) -> list:
+    """Douglas-Peucker (~50 m): the full ORS geometry is ~10x larger and looks identical on a map."""
+    if len(coords) < 3:
+        return coords
+    line = LineString([c[:2] for c in coords]).simplify(tolerance_deg, preserve_topology=False)
+    return [[round(x, 5), round(y, 5)] for x, y in line.coords]
+
+
+def _route_summary(route_geojson: dict) -> tuple[list, float | None, float | None]:
+    feature = route_geojson['features'][0]
+    summary = feature.get('properties', {}).get('summary', {})
+    distance = summary.get('distance')  # miles: the request asks ORS for units=mi
+    duration = summary.get('duration')  # seconds
+    return (feature['geometry']['coordinates'],
+            float(distance) if distance is not None else None,
+            float(duration) / 3600 if duration is not None else None)
+
+
+def _map_geojson(coords: list, origin: tuple, dest: tuple, labels: tuple, stops: list) -> dict:
+    features = [{
+        'type': 'Feature',
+        'geometry': {'type': 'LineString', 'coordinates': _simplify(coords)},
+        'properties': {'kind': 'route'},
+    }]
+    for kind, (lat, lon), label in (('origin', origin, labels[0]), ('destination', dest, labels[1])):
+        features.append({'type': 'Feature', 'geometry': {'type': 'Point', 'coordinates': [lon, lat]},
+                         'properties': {'kind': kind, 'label': label}})
+    for n, s in enumerate(stops, start=1):
+        features.append({
+            'type': 'Feature',
+            'geometry': {'type': 'Point', 'coordinates': [s['lon'], s['lat']]},
+            'properties': {'kind': 'fuel_stop', 'stop_number': n, 'name': s['name'], 'address': s['address'],
+                           'price_per_gallon': s['price_per_gallon'], 'gallons': s['gallons'], 'cost': s['cost']},
+        })
+    return {'type': 'FeatureCollection', 'features': features}
+
+
+class RoutePlanError(Exception):
+    def __init__(self, payload: dict, code: int):
+        self.payload, self.code = payload, code
+
+
+def build_plan(data: dict) -> dict:
+    """Validate input and plan the trip. Raises RoutePlanError with the HTTP response to send."""
+    serializer = RouteRequestSerializer(data=data)
+    if not serializer.is_valid():
+        raise RoutePlanError(serializer.errors, status.HTTP_400_BAD_REQUEST)
+    v = serializer.validated_data
+    origin, dest = v['origin'], v['destination']
+
+    started = time.perf_counter()
+    token = ors_client.api_calls.set(0)
+    try:
+        origin_coords = ors_client.resolve(origin)
+        dest_coords   = ors_client.resolve(dest)
+
+        plan_key = 'plan:' + hashlib.sha1(json.dumps(
+            [origin_coords, dest_coords, v.get('start_fuel_gallons'), v.get('stop_penalty_usd'),
+             getattr(settings, 'ORS_PROFILE', '')]).encode()).hexdigest()
+        cached = cache.get(plan_key)
+        if cached is not None:
+            cached['meta'] = {**cached['meta'], 'cached': True, 'external_api_calls': ors_client.api_calls.get(),
+                              'compute_ms': round((time.perf_counter() - started) * 1000, 1)}
+            return cached
+
+        route_geojson = ors_client.get_route(origin_coords, dest_coords)
+        coords, road_miles, hours = _route_summary(route_geojson)
+        plan = plan_stops(coords, total_miles=road_miles,
+                          start_fuel_gallons=v.get('start_fuel_gallons', 0.0),
+                          stop_penalty_usd=v.get('stop_penalty_usd'))
+    except requests.exceptions.RequestException as exc:
+        logger.error('Routing service request failed',
+                     extra={'origin': origin, 'dest': dest, 'error': _redact(str(exc))})
+        raise RoutePlanError({'error': f'Routing service unavailable: {_redact(str(exc))}'},
+                             status.HTTP_502_BAD_GATEWAY) from exc
+    except ValueError as exc:
+        logger.warning('Rejected route request', extra={'origin': origin, 'dest': dest, 'error': str(exc)})
+        raise RoutePlanError({'error': str(exc)}, status.HTTP_400_BAD_REQUEST) from exc
+    except InfeasibleRouteError as exc:
+        logger.warning('Route has stretches with no reachable fuel station',
+                       extra={'origin': origin, 'dest': dest, 'gaps': len(exc.warnings)})
+        raise RoutePlanError({'error': 'No feasible fuel plan for this route.', 'warnings': exc.warnings},
+                             status.HTTP_422_UNPROCESSABLE_ENTITY) from exc
+    finally:
+        calls = ors_client.api_calls.get()
+        ors_client.api_calls.reset(token)
+
+    data = {
+        'fuel_stops'          : plan.stops,
+        'total_fuel_cost'     : plan.total_cost,
+        'total_gallons'       : plan.total_gallons,
+        'total_distance_miles': plan.total_miles,
+        'duration_hours'      : round(hours, 2) if hours is not None else None,
+        'route_geojson'       : _map_geojson(coords, origin_coords, dest_coords, (origin, dest), plan.stops),
+        'google_maps_url'     : _maps_url(origin, dest, plan.stops),
+        'map_url'             : '/api/route/map/?' + urllib.parse.urlencode({'origin': origin, 'destination': dest}),
+        'warnings'            : plan.warnings,
+        'notes'               : plan.notes,
+        'assumptions'         : {
+            'mpg'               : settings.VEHICLE_MPG,
+            'range_miles'       : settings.VEHICLE_RANGE_MILES,
+            'tank_gallons'      : settings.VEHICLE_RANGE_MILES / settings.VEHICLE_MPG,
+            'start_fuel_gallons': v.get('start_fuel_gallons', 0.0),
+            'detour_miles'      : settings.MAX_STATION_DETOUR_MILES,
+        },
+        'meta'                : {
+            'external_api_calls' : calls,
+            'cached'             : False,
+            'stations_considered': plan.stations_considered,
+            'compute_ms'         : round((time.perf_counter() - started) * 1000, 1),
+        },
+    }
+    data = RouteResponseSerializer(data).data
+    cache.set(plan_key, data, getattr(settings, 'PLAN_CACHE_SECONDS', 3600))
+    return data
+
+
 class HealthView(APIView):
     permission_classes = [AllowAny]
 
@@ -64,65 +186,49 @@ class HealthView(APIView):
         )
 
 
+_ROUTE_DESCRIPTION = (
+    'Resolves origin/destination ("City, ST" offline; addresses via ORS), makes one ORS '
+    'directions call (cached), then computes the provably cheapest set of fuel stops for a '
+    '500-mile-range, 10-MPG vehicle. Returns stops, total cost, a GeoJSON map and a map page URL.'
+)
+
+
 class RouteView(APIView):
     permission_classes = [AllowAny]
 
-    @extend_schema(
-        request=RouteRequestSerializer,
-        responses={200: RouteResponseSerializer},
-        summary='Plan cheapest fuel stops for a US road trip',
-        description=(
-            'Geocodes origin/destination via ORS, fetches the driving route, '
-            'then walks the route in 500-mile windows to find the cheapest '
-            'diesel stop within 30 miles. Returns stops, total cost, route '
-            'GeoJSON, and a Google Maps URL.'
-        ),
-    )
+    @extend_schema(request=RouteRequestSerializer, responses={200: RouteResponseSerializer},
+                   summary='Plan cheapest fuel stops for a US road trip', description=_ROUTE_DESCRIPTION)
     def post(self, request):
-        serializer = RouteRequestSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        return self._respond(request.data)
 
-        origin = serializer.validated_data['origin']
-        dest   = serializer.validated_data['destination']
+    @extend_schema(
+        parameters=[OpenApiParameter('origin', str, required=True),
+                    OpenApiParameter('destination', str, required=True),
+                    OpenApiParameter('start_fuel_gallons', float),
+                    OpenApiParameter('stop_penalty_usd', float)],
+        responses={200: RouteResponseSerializer},
+        summary='Plan cheapest fuel stops (query-string variant)', description=_ROUTE_DESCRIPTION,
+    )
+    def get(self, request):
+        return self._respond(request.query_params.dict())
 
+    @staticmethod
+    def _respond(data):
         try:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                f_origin = pool.submit(geocode, origin)
-                f_dest   = pool.submit(geocode, dest)
-            origin_coords = f_origin.result()
-            dest_coords   = f_dest.result()
-            route_geojson = get_route(origin_coords, dest_coords)
-        except requests.exceptions.RequestException as exc:
-            logger.error(
-                'Routing service request failed',
-                extra={'origin': origin, 'dest': dest, 'error': _redact(str(exc))},
-            )
-            return Response(
-                {'error': f'Routing service unavailable: {_redact(str(exc))}'},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
-        except ValueError as exc:
-            logger.warning(
-                'Rejected route request',
-                extra={'origin': origin, 'dest': dest, 'error': str(exc)},
-            )
-            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(build_plan(data))
+        except RoutePlanError as exc:
+            return Response(exc.payload, status=exc.code)
 
-        coords = route_geojson['features'][0]['geometry']['coordinates']
-        stops, total_miles, warnings = plan_stops(coords)
-        if warnings:
-            logger.warning(
-                'Route has stretches with no reachable fuel station',
-                extra={'origin': origin, 'dest': dest, 'gaps': len(warnings)},
-            )
 
-        data = {
-            'fuel_stops'          : stops,
-            'total_fuel_cost'     : round(sum(s['cost'] for s in stops), 2),
-            'total_distance_miles': total_miles,
-            'route_geojson'       : route_geojson,
-            'google_maps_url'     : _maps_url(origin, dest, stops),
-            'warnings'            : warnings,
-        }
-        return Response(RouteResponseSerializer(data).data)
+def route_map(request):
+    """Interactive map (Leaflet + OpenStreetMap) of the same plan; reuses the cached result."""
+    try:
+        plan, code = build_plan(request.GET.dict()), 200
+    except RoutePlanError as exc:
+        plan, code = exc.payload, exc.code
+    ok = code == 200
+    avg = plan['total_fuel_cost'] / plan['total_gallons'] if ok and plan['total_gallons'] else None
+    return render(request, 'routing/map.html', {
+        'plan': plan, 'plan_json': json.dumps(plan), 'ok': ok, 'avg_price': avg,
+        'origin': request.GET.get('origin', ''), 'destination': request.GET.get('destination', ''),
+    }, status=code)

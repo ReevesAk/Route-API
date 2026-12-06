@@ -79,26 +79,26 @@ class VehicleSettingsTests(SimpleTestCase):
         return reloaded
 
     def test_defaults(self):
-        keys = ('VEHICLE_RANGE_MILES', 'VEHICLE_MPG', 'REFUEL_LOWER_PERCENT', 'MAX_STATION_DETOUR_MILES')
+        keys = ('VEHICLE_RANGE_MILES', 'VEHICLE_MPG', 'MAX_STATION_DETOUR_MILES', 'STOP_PENALTY_USD')
         with patch.dict(os.environ, {}):
             for key in keys:
                 os.environ.pop(key, None)
             s = self._load_settings({})
         self.assertEqual(s.VEHICLE_RANGE_MILES, 500)
         self.assertEqual(s.VEHICLE_MPG, 10)
-        self.assertEqual(s.REFUEL_LOWER_PERCENT, 0.70)
-        self.assertEqual(s.MAX_STATION_DETOUR_MILES, 30)
+        self.assertEqual(s.MAX_STATION_DETOUR_MILES, 10)
+        self.assertEqual(s.STOP_PENALTY_USD, 5)
 
     def test_env_overrides_are_cast(self):
         s = self._load_settings({
             'VEHICLE_RANGE_MILES': '650',
             'VEHICLE_MPG': '7.5',
-            'REFUEL_LOWER_PERCENT': '0.6',
+            'STOP_PENALTY_USD': '0',
             'MAX_STATION_DETOUR_MILES': '15',
         })
         self.assertEqual(s.VEHICLE_RANGE_MILES, 650)
         self.assertEqual(s.VEHICLE_MPG, 7.5)
-        self.assertEqual(s.REFUEL_LOWER_PERCENT, 0.6)
+        self.assertEqual(s.STOP_PENALTY_USD, 0)
         self.assertEqual(s.MAX_STATION_DETOUR_MILES, 15)
 
 

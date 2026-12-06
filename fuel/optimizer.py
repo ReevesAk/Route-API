@@ -1,168 +1,335 @@
-import bisect
-import math
-from typing import NamedTuple
+"""
+Cheapest fuel plan along a route.
 
+Three steps:
+
+1. **Corridor search.** The route is densified to 1-mile spacing and indexed in a
+   KD-tree on the unit sphere. Every station within ``MAX_STATION_DETOUR_MILES``
+   is snapped to its nearest route point, giving its mile marker along the trip.
+2. **Optimal refuelling.** This is the classic gas-station problem on a line (fixed
+   station positions, buy any amount, tank of ``range / mpg`` gallons). Greedy is
+   provably optimal: if a cheaper station is within range, buy just enough to reach
+   the *nearest* one; otherwise fill up and go to the cheapest station in range —
+   or buy just enough to finish when the destination is in range. The tests check
+   it against an exact linear-programming solver.
+3. **Stop cleanup.** The pure optimum sometimes stops for 2 gallons to reach a station
+   a cent cheaper. Stops saving less than ``STOP_PENALTY_USD`` each are removed.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+from itertools import pairwise
+from typing import NamedTuple, Sequence
+
+import numpy as np
 from django.conf import settings
+from scipy.spatial import cKDTree
 
 from .loader import load_stations
+
+EARTH_RADIUS_MI = 3958.8
+EPS = 1e-9
+
+
+class InfeasibleRouteError(Exception):
+    """A stretch of the route has no reachable station within one tank."""
+
+    def __init__(self, warnings: list[dict]):
+        self.warnings = warnings
+        super().__init__('; '.join(w['message'] for w in warnings))
 
 
 class FuelPlan(NamedTuple):
     stops: list[dict]
     total_miles: float
     warnings: list[dict]   # gaps where no station was reachable on one tank
+    total_cost: float = 0.0
+    total_gallons: float = 0.0
+    notes: list[str] = []
+    stations_considered: int = 0
 
 
-def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Great-circle distance in miles."""
-    R = 3958.8
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * R * math.asin(math.sqrt(a))
+# --------------------------------------------------------------------------- geometry
+
+def _haversine(lat1, lon1, lat2, lon2):
+    """Vectorised great-circle distance in miles."""
+    lat1, lon1, lat2, lon2 = map(np.radians, (lat1, lon1, lat2, lon2))
+    a = np.sin((lat2 - lat1) / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2
+    return 2 * EARTH_RADIUS_MI * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
 
-def _lon_pad(miles: float, max_abs_lat: float) -> float:
-    """Degrees of longitude spanning `miles` at the latitude where a degree is narrowest."""
-    lat = min(max_abs_lat, 89.0)
-    return miles / (69.17 * math.cos(math.radians(lat)))
+def _xyz(lat, lon):
+    lat, lon = np.radians(np.asarray(lat, float)), np.radians(np.asarray(lon, float))
+    return np.column_stack((np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)))
 
 
-def _cheapest_near(
-    points: list[tuple[float, float, float]],
-    stations_sorted: list[dict],
-    station_lats: list[float],
-    detour_mi: float,
-) -> tuple[dict, float] | None:
+def _densify(coords: np.ndarray, step_mi: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    """[lon, lat] polyline -> (points no more than step_mi apart, cumulative miles)."""
+    seg = _haversine(coords[:-1, 1], coords[:-1, 0], coords[1:, 1], coords[1:, 0])
+    parts = [coords[:1]]
+    for i, n in enumerate(np.maximum(1, np.ceil(seg / step_mi).astype(int))):
+        t = np.arange(1, n + 1)[:, None] / n
+        parts.append(coords[i] + (coords[i + 1] - coords[i]) * t)
+    dense = np.vstack(parts)
+    d = _haversine(dense[:-1, 1], dense[:-1, 0], dense[1:, 1], dense[1:, 0])
+    return dense, np.concatenate(([0.0], np.cumsum(d)))
+
+
+class StationIndex:
+    """All stations as numpy arrays, built once per process."""
+
+    def __init__(self, stations: list[dict]):
+        self.stations = stations
+        self.lat = np.array([s['lat'] for s in stations], float)
+        self.lon = np.array([s['lon'] for s in stations], float)
+
+    def near_route(self, coords: np.ndarray, detour_mi: float, scale_to_miles: float | None = None):
+        """Yield (station, mile_marker, miles_off_route) for stations near the route."""
+        if len(coords) < 2 or not self.stations:
+            return []
+        dense, cum = _densify(coords)
+        if scale_to_miles and cum[-1] > 0:
+            cum = cum * (scale_to_miles / cum[-1])  # align with the road distance
+
+        # Box around the route padded by the detour; a degree of longitude narrows with latitude.
+        lat_pad = detour_mi / 69.0 + 0.05
+        max_lat = min(float(np.abs(dense[:, 1]).max()) + lat_pad, 89.0)
+        lon_pad = detour_mi / (69.17 * np.cos(np.radians(max_lat))) + 0.05
+        lon_lo, lat_lo = dense.min(0) - (lon_pad, lat_pad)
+        lon_hi, lat_hi = dense.max(0) + (lon_pad, lat_pad)
+        box = np.nonzero((self.lat >= lat_lo) & (self.lat <= lat_hi)
+                         & (self.lon >= lon_lo) & (self.lon <= lon_hi))[0]
+        if not len(box):
+            return []
+        chord_limit = 2 * np.sin(detour_mi / (2 * EARTH_RADIUS_MI))
+        dist, nearest = cKDTree(_xyz(dense[:, 1], dense[:, 0])).query(
+            _xyz(self.lat[box], self.lon[box]), distance_upper_bound=chord_limit)
+        hit = np.isfinite(dist)
+        off = 2 * EARTH_RADIUS_MI * np.arcsin(np.clip(dist[hit] / 2, 0, 1))
+        return [(self.stations[i], float(m), float(o))
+                for i, m, o in zip(box[hit], cum[nearest[hit]], off, strict=True)]
+
+
+_lock = threading.Lock()
+_index: StationIndex | None = None
+
+
+def get_index() -> StationIndex:
+    global _index
+    if _index is None:
+        with _lock:
+            if _index is None:
+                _index = StationIndex(load_stations())
+    return _index
+
+
+# --------------------------------------------------------------------------- optimizer
+
+@dataclass(frozen=True)
+class Candidate:
+    mile: float
+    price: float
+    ref: object = None
+
+
+@dataclass
+class Stop:
+    candidate: Candidate
+    gallons: float
+    cost: float
+    fuel_on_arrival: float
+
+
+@dataclass
+class Plan:
+    stops: list[Stop] = field(default_factory=list)
+    total_gallons: float = 0.0
+    total_cost: float = 0.0
+
+
+def _gaps(stations: Sequence[Candidate], total: float, max_range: float, detour_mi: float) -> list[dict]:
+    marks = [0.0] + sorted(s.mile for s in stations) + [total]
+    return [{
+        'from_mile': round(a, 1),
+        'to_mile'  : round(b, 1),
+        'message'  : (f'No fuel station within {detour_mi:g} miles of the route between mile {a:.0f} '
+                      f'and mile {b:.0f}; the vehicle cannot cover this stretch on one '
+                      f'{max_range:g}-mile tank.'),
+    } for a, b in pairwise(marks) if b - a > max_range + EPS]
+
+
+def _greedy(stations, start, fuel, total, capacity, mpg) -> Plan:
+    plan, i, n = Plan(), start, len(stations)
+    while True:
+        here = stations[i]
+        can_buy = here.price != float('inf')  # the virtual origin sells nothing
+        reach = capacity * mpg if can_buy else fuel * mpg
+        to_dest = total - here.mile
+        if not can_buy and to_dest <= reach + EPS:
+            return plan
+
+        reachable, j = [], i + 1
+        while j < n and stations[j].mile - here.mile <= reach + EPS:
+            reachable.append(j)
+            j += 1
+        cheaper = next((k for k in reachable if stations[k].price < here.price), None)
+
+        if cheaper is not None:
+            buy, nxt = max(0.0, (stations[cheaper].mile - here.mile) / mpg - fuel), cheaper
+        elif to_dest <= capacity * mpg + EPS:
+            buy, nxt = max(0.0, to_dest / mpg - fuel), None
+        elif reachable:
+            buy = capacity - fuel
+            nxt = min(reachable, key=lambda k: (stations[k].price, stations[k].mile))
+        else:
+            raise InfeasibleRouteError([{
+                'from_mile': round(here.mile, 1), 'to_mile': round(here.mile + reach, 1),
+                'message': f'No fuel station reachable after mile {here.mile:.0f}.',
+            }])
+
+        if buy > EPS:
+            plan.stops.append(Stop(here, buy, buy * here.price, fuel))
+            plan.total_gallons += buy
+            plan.total_cost += buy * here.price
+        fuel += buy
+        if nxt is None:
+            return plan
+        fuel -= (stations[nxt].mile - here.mile) / mpg
+        i = nxt
+
+
+def optimal_plan(stations: Sequence[Candidate], total_miles: float, max_range: float = 500,
+                 mpg: float = 10, start_fuel: float = 0.0, first_stop_window: float = 50) -> Plan:
     """
-    Cheapest station within detour_mi of any (cum_miles, lat, lon) point.
-    Returns (station, cum_miles of the nearest qualifying point) or None.
+    Cheapest plan for a trip of total_miles.
+
+    start_fuel == 0 means an empty tank at the origin: the first stop is one of the
+    stations within first_stop_window miles of the nearest listed station, and the
+    drive to it is billed at its price, so the total covers every gallon burned.
     """
-    if not points:
-        return None
+    capacity = max_range / mpg
+    if not 0 <= start_fuel <= capacity + EPS:
+        raise ValueError(f'start_fuel must be between 0 and {capacity:g} gallons.')
+    ordered = sorted((s for s in stations if -EPS <= s.mile <= total_miles + EPS),
+                     key=lambda s: (s.mile, s.price))
 
-    # Bounding box of the points, expanded by the detour radius, then a
-    # binary search on the lat-sorted stations to get the candidates.
-    lat_pad = detour_mi / 69.0   # degrees lat ≈ miles / 69
-    lat_lo = min(la for _, la, _ in points) - lat_pad
-    lat_hi = max(la for _, la, _ in points) + lat_pad
-    lon_pad = _lon_pad(detour_mi, max(abs(lat_lo), abs(lat_hi)))
-    lon_lo = min(lo for _, _, lo in points) - lon_pad
-    lon_hi = max(lo for _, _, lo in points) + lon_pad
-    lo_i = bisect.bisect_left(station_lats, lat_lo)
-    hi_i = bisect.bisect_right(station_lats, lat_hi)
-    candidates = [s for s in stations_sorted[lo_i:hi_i] if lon_lo <= s['lon'] <= lon_hi]
+    if start_fuel > 0:
+        origin = Candidate(0.0, float('inf'))
+        return _greedy([origin, *ordered], 0, start_fuel, total_miles, capacity, mpg)
 
-    best: tuple[dict, float] | None = None
-    best_price = float('inf')
-    for (cum, wp_lat, wp_lon) in points:
-        for st in candidates:
-            if st['price'] >= best_price:
-                continue
-            if _haversine(wp_lat, wp_lon, st['lat'], st['lon']) <= detour_mi:
-                best = (st, cum)
-                best_price = st['price']
+    if not ordered or ordered[0].mile > max_range + EPS:
+        raise InfeasibleRouteError(_gaps(ordered, total_miles, max_range, 0) or [{
+            'from_mile': 0.0, 'to_mile': round(total_miles, 1),
+            'message': 'No fuel station along the route.'}])
+    window = min(ordered[0].mile + first_stop_window, max_range)
+
+    best, error = None, None
+    for k in (k for k, s in enumerate(ordered) if s.mile <= window + EPS):
+        first = ordered[k]
+        try:
+            plan = _greedy(ordered, k, 0.0, total_miles, capacity, mpg)
+        except InfeasibleRouteError as exc:
+            error = exc
+            continue
+        lead = first.mile / mpg  # fuel for origin -> first stop, billed at the first stop
+        if lead > EPS:
+            if plan.stops and plan.stops[0].candidate is first:
+                plan.stops[0].gallons += lead
+                plan.stops[0].cost += lead * first.price
+            else:
+                plan.stops.insert(0, Stop(first, lead, lead * first.price, 0.0))
+            plan.total_gallons += lead
+            plan.total_cost += lead * first.price
+        if best is None or plan.total_cost < best.total_cost - EPS:
+            best = plan
+    if best is None:
+        raise error
     return best
 
 
-def _build_cumulative(coords: list) -> list[float]:
-    cum = [0.0]
-    for i in range(1, len(coords)):
-        lon1, lat1 = coords[i - 1]
-        lon2, lat2 = coords[i]
-        cum.append(cum[-1] + _haversine(lat1, lon1, lat2, lon2))
-    return cum
+def with_stop_penalty(stations: Sequence[Candidate], total_miles: float, penalty: float,
+                      max_rounds: int = 25, **kwargs) -> Plan:
+    """Drop stops that save less than ``penalty`` dollars each (0 = pure optimum)."""
+    plan = optimal_plan(stations, total_miles, **kwargs)
+    if penalty <= 0:
+        return plan
+    pool = list(stations)
+    for _ in range(max_rounds):
+        for stop in sorted(plan.stops, key=lambda s: s.gallons):
+            trial_pool = [s for s in pool if s is not stop.candidate]
+            try:
+                trial = optimal_plan(trial_pool, total_miles, **kwargs)
+            except InfeasibleRouteError:
+                continue
+            saved = len(plan.stops) - len(trial.stops)
+            if saved > 0 and trial.total_cost - plan.total_cost <= penalty * saved + EPS:
+                plan, pool = trial, trial_pool
+                break
+        else:
+            break
+    return plan
 
 
-def plan_stops(route_coords: list, stations: list | None = None) -> FuelPlan:
+# --------------------------------------------------------------------------- entry point
+
+def plan_stops(route_coords: list, stations: list | None = None, total_miles: float | None = None,
+               start_fuel_gallons: float = 0.0, stop_penalty_usd: float | None = None) -> FuelPlan:
     """
-    Walk route_coords ([lon, lat] pairs from ORS) in 500-mile windows.
-    In each 70–100% refuel zone, pick the cheapest station within 30 miles of
-    any sampled waypoint.
+    Plan the cheapest fuel stops along route_coords ([lon, lat] pairs from ORS).
 
-    Returns FuelPlan(stops, total_miles, warnings). A warning is added for
-    each stretch where no station is reachable within the vehicle's range.
+    total_miles is the road distance reported by the routing API; when omitted it
+    is measured from the geometry. Raises InfeasibleRouteError when some stretch
+    has no station within one tank of range.
     """
-    max_range  = getattr(settings, 'VEHICLE_RANGE_MILES', 500)
-    mpg        = getattr(settings, 'VEHICLE_MPG', 10)
-    lower_pct  = getattr(settings, 'REFUEL_LOWER_PERCENT', 0.70)
-    detour_mi  = getattr(settings, 'MAX_STATION_DETOUR_MILES', 30)
+    max_range = float(getattr(settings, 'VEHICLE_RANGE_MILES', 500))
+    mpg       = float(getattr(settings, 'VEHICLE_MPG', 10))
+    detour_mi = float(getattr(settings, 'MAX_STATION_DETOUR_MILES', 10))
+    window    = float(getattr(settings, 'FIRST_STOP_WINDOW_MILES', 50))
+    penalty   = (stop_penalty_usd if stop_penalty_usd is not None
+                 else float(getattr(settings, 'STOP_PENALTY_USD', 5)))
 
-    if not route_coords:
+    if not route_coords or len(route_coords) < 2:
         return FuelPlan([], 0.0, [])
 
-    if stations is None:
-        stations = load_stations()
+    coords = np.asarray(route_coords, float)[:, :2]
+    if total_miles is None:
+        total_miles = float(_haversine(coords[:-1, 1], coords[:-1, 0], coords[1:, 1], coords[1:, 0]).sum())
 
-    # Lat-sorted index for O(log n) spatial pre-filtering per refuel zone.
-    stations_sorted = sorted(stations, key=lambda s: s['lat'])
-    station_lats    = [s['lat'] for s in stations_sorted]
+    index = get_index() if stations is None else StationIndex(stations)
+    near = index.near_route(coords, detour_mi, scale_to_miles=total_miles)
+    candidates = [Candidate(mile, st['price'], (st, off)) for st, mile, off in near]
 
-    cumulative  = _build_cumulative(route_coords)
-    total_miles = cumulative[-1]
+    gaps = _gaps(candidates, total_miles, max_range, detour_mi)
+    if gaps:
+        raise InfeasibleRouteError(gaps)
 
-    # Downsample to ~10-mile intervals for performance (~280 points NY→LA)
-    sampled: list[tuple[float, float, float]] = []  # (cum_miles, lat, lon)
-    last_sampled = -999.0
-    for i, cum in enumerate(cumulative):
-        if cum - last_sampled >= 10.0:
-            lon, lat = route_coords[i]
-            sampled.append((cum, lat, lon))
-            last_sampled = cum
+    plan = with_stop_penalty(candidates, total_miles, penalty, max_range=max_range, mpg=mpg,
+                             start_fuel=start_fuel_gallons, first_stop_window=window)
 
-    stops: list[dict] = []
-    warnings: list[dict] = []
-    last_stop_mile = 0.0
-
-    for _ in range(50):  # safety cap
-        if last_stop_mile + max_range >= total_miles:
-            break
-
-        refuel_min = last_stop_mile + max_range * lower_pct
-        refuel_max = last_stop_mile + max_range
-
-        # Prefer the cheapest station in the 70-100% refuel zone. If there is
-        # none, take the cheapest one anywhere ahead that is still within range.
-        zone_pts = [p for p in sampled if refuel_min <= p[0] <= refuel_max]
-        best = _cheapest_near(zone_pts, stations_sorted, station_lats, detour_mi)
-        if best is None:
-            ahead_pts = [p for p in sampled if last_stop_mile < p[0] <= refuel_max]
-            best = _cheapest_near(ahead_pts, stations_sorted, station_lats, detour_mi)
-
-        if best is None:
-            # No station reachable on this tank: flag the gap and resume
-            # planning from where the tank runs out.
-            warnings.append({
-                'from_mile': round(last_stop_mile, 1),
-                'to_mile'  : round(refuel_max, 1),
-                'message'  : (
-                    f'No fuel station within {detour_mi} miles of the route between '
-                    f'mile {last_stop_mile:.0f} and mile {refuel_max:.0f}; the vehicle '
-                    f'cannot cover this stretch on one {max_range}-mile tank.'
-                ),
-            })
-            last_stop_mile = refuel_max
-            continue
-
-        best_station, best_mile = best
-        best_price = best_station['price']
-        miles_from_last = best_mile - last_stop_mile
-        gallons = miles_from_last / mpg
-        addr = ', '.join(filter(None, [
-            best_station['address'], best_station['city'], best_station['state']
-        ]))
-
+    stops, last_mile = [], 0.0
+    for stop in plan.stops:
+        st, off = stop.candidate.ref
         stops.append({
-            'name'                : best_station['name'],
-            'address'             : addr,
-            'lat'                 : best_station['lat'],
-            'lon'                 : best_station['lon'],
-            'price_per_gallon'    : round(best_price, 3),
-            'gallons'             : round(gallons, 2),
-            'cost'                : round(gallons * best_price, 2),
-            'miles_from_last_stop': round(miles_from_last, 1),
+            'name'                    : st['name'],
+            'address'                 : ', '.join(filter(None, [st['address'], st['city'], st['state']])),
+            'lat'                     : st['lat'],
+            'lon'                     : st['lon'],
+            'price_per_gallon'        : round(stop.candidate.price, 3),
+            'gallons'                 : round(stop.gallons, 2),
+            'cost'                    : round(stop.cost + EPS, 2),
+            'mile_marker'             : round(stop.candidate.mile, 1),
+            'miles_from_last_stop'    : round(stop.candidate.mile - last_mile, 1),
+            'fuel_on_arrival_gallons' : round(stop.fuel_on_arrival, 2),
+            'distance_from_route_miles': round(off, 1),
         })
-        last_stop_mile = best_mile
+        last_mile = stop.candidate.mile
 
-    return FuelPlan(stops, round(total_miles, 1), warnings)
+    notes = []
+    if start_fuel_gallons == 0 and stops and stops[0]['mile_marker'] > 25:
+        notes.append(f"No listed station near the origin; fuel for the first {stops[0]['mile_marker']:.0f} "
+                     "miles is billed at the first stop's price so the total covers the whole trip.")
+
+    return FuelPlan(stops, round(total_miles, 1), [], round(plan.total_cost + EPS, 2),
+                    round(plan.total_gallons, 2), notes, len(candidates))
