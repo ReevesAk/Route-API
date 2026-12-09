@@ -150,7 +150,7 @@ class RouteViewTests(TestCase):
 
     @patch('routing.views.ors_client.resolve', side_effect=requests.exceptions.HTTPError(
         '503 Server Error: Service Unavailable for url: '
-        'https://api.openrouteservice.org/geocode/search?api_key=SECRET123&text=NYC&size=1'
+        'https://api.heigit.org/pelias/v1/search?api_key=SECRET123&text=NYC&size=1'
     ))
     def test_502_body_and_log_do_not_leak_api_key(self, *_):
         with self.assertLogs('routing.views', level='ERROR') as logs:

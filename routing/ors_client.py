@@ -7,7 +7,10 @@ from django.core.cache import cache
 
 from fuel.geocoder import resolve_city
 
-_BASE = 'https://api.openrouteservice.org'
+# api.openrouteservice.org was retired on 2026-11-24 (HTTP 410); HeiGIT now serves
+# the same APIs, with the same keys, under api.heigit.org/<service>/<version>.
+_ORS_BASE    = 'https://api.heigit.org/openrouteservice'
+_PELIAS_BASE = 'https://api.heigit.org/pelias/v1'
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +43,7 @@ def geocode(text: str) -> tuple[float, float]:
     logger.info('ORS geocode cache miss', extra={'query': text})
     _count_call()
     resp = requests.get(
-        f'{_BASE}/geocode/search',
+        f'{_PELIAS_BASE}/search',
         params={
             'api_key'        : settings.ORS_API_KEY,
             'text'           : text,
@@ -87,7 +90,7 @@ def get_route(origin: tuple[float, float], dest: tuple[float, float]) -> dict:
     o_lat, o_lon = origin
     d_lat, d_lon = dest
     resp = requests.post(
-        f'{_BASE}/v2/directions/{profile}/geojson',
+        f'{_ORS_BASE}/v2/directions/{profile}/geojson',
         headers={
             'Authorization': settings.ORS_API_KEY,
             'Content-Type' : 'application/json',

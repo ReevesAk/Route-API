@@ -179,7 +179,7 @@ class RouteEndToEndTests(TestCase):
         self.assertIn('connection reset', resp.data['error'])
 
     def test_geocoding_http_error_returns_502_without_api_key(self):
-        url = 'https://api.openrouteservice.org/geocode/search?api_key=SECRET123&text=Main&size=1'
+        url = 'https://api.heigit.org/pelias/v1/search?api_key=SECRET123&text=Main&size=1'
         self.mock_get.side_effect = None
         self.mock_get.return_value.raise_for_status.side_effect = _http_error(503, url)
         resp = self._post(origin='100 Chadbourne St')
